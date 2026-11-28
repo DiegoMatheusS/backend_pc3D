@@ -83,6 +83,7 @@ export type OpcoesProdutoIa = {
   criabytePlan?: boolean;
   noBrowser?: boolean;
   detalharPagina?: boolean;
+  verificarOferta?: boolean;
   urlAfiliada?: string;
 };
 
@@ -541,10 +542,14 @@ export class ProdutoIaPythonService {
       process.env.PRODUTO_IA_TIMEOUT_MS ??
         (opcoes.detalharPagina ? 180_000 : 90_000),
     );
+    const timeoutPadrao = opcoes.verificarOferta ? 20_000 : 90_000;
     const timeoutMs =
       Number.isFinite(timeoutConfigurado) && timeoutConfigurado >= 5_000
-        ? Math.min(timeoutConfigurado, 180_000)
-        : 90_000;
+        ? Math.min(
+            timeoutConfigurado,
+            opcoes.verificarOferta ? timeoutPadrao : 180_000,
+          )
+        : timeoutPadrao;
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
@@ -561,6 +566,7 @@ export class ProdutoIaPythonService {
           enrich: opcoes.enrich ?? false,
           criabytePlan: opcoes.criabytePlan ?? false,
           noBrowser: opcoes.noBrowser ?? false,
+          ...(opcoes.verificarOferta && { verificarOferta: true }),
           ...(opcoes.detalharPagina !== undefined
             ? { detalharPagina: opcoes.detalharPagina }
             : {}),
