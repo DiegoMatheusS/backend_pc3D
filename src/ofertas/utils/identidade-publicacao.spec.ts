@@ -1,4 +1,43 @@
-import { mesmaPublicacaoMarketplace } from './identidade-publicacao';
+import {
+  mesmaPublicacaoMarketplace,
+  redirecionouParaOutraPublicacao,
+} from './identidade-publicacao';
+
+describe('identidade em redirecionamentos de ofertas', () => {
+  it.each([
+    [
+      'https://amazon.com.br/dp/B000000001',
+      'https://www.amazon.com.br/dp/B000000002',
+    ],
+    [
+      'https://www.amazon.com.br/dp/B000000001',
+      'https://www.amazon.com.br/s?k=ssd',
+    ],
+    [
+      'https://www.magazineluiza.com.br/ssd/p/abcd1234/?seller_id=loja1',
+      'https://www.magazineluiza.com.br/ssd/p/abcd1234/?seller_id=loja2',
+    ],
+    [
+      'https://shopee.com.br/product/123/456',
+      'https://shopee.com.br/SSD-i.123.457',
+    ],
+    [
+      'https://www.mercadolivre.com.br/ssd/p/MLB123456?wid=MLB123457',
+      'https://produto.mercadolivre.com.br/MLB-123458-ssd',
+    ],
+  ])('identifica troca entre %s e %s', (origem, destino) => {
+    expect(redirecionouParaOutraPublicacao(origem, destino)).toBe(true);
+  });
+
+  it('aceita a mesma publicação com outro formato de URL', () => {
+    expect(
+      redirecionouParaOutraPublicacao(
+        'https://www.amazon.com.br/Produto/dp/B000000001',
+        'https://www.amazon.com.br/gp/product/B000000001?tag=afiliado',
+      ),
+    ).toBe(false);
+  });
+});
 
 describe('identidade de publicação', () => {
   const catalogo = 'https://www.mercadolivre.com.br/fonte/p/MLB37817321';

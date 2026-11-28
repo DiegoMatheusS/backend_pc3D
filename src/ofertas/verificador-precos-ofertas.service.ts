@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { ProdutoIaPythonService } from '../ia/produto-ia-python.service';
+import { redirecionouParaOutraPublicacao } from './utils/identidade-publicacao';
 import {
   obterCabecalhoHttp,
   requisitarUrlPublicaUmaVez,
@@ -15,9 +16,16 @@ type ResultadoConsultaPreco =
       preco: number;
       urlFinal: string;
       origemPreco: OrigemPrecoVerificado;
+      disponivel?: true;
     }
   | {
       status: 'INDISPONIVEL';
+      urlFinal: string;
+      motivo: string;
+      estoqueConfirmado?: true;
+    }
+  | {
+      status: 'OUTRO_ANUNCIO';
       urlFinal: string;
       motivo: string;
     }
@@ -60,6 +68,7 @@ type PrecoExtraido = {
   preco: number | null;
   origem: OrigemPrecoVerificado | null;
   indisponivel: boolean;
+  disponivel?: true;
 };
 
 type CandidatoPrecoJson = {
@@ -166,7 +175,13 @@ export class VerificadorPrecosOfertasService {
   private buscarPrecoEmJsonLd(valor: unknown, profundidade = 0): number | null {
     if (profundidade > 10 || valor === null || valor === undefined) return null;
     if (Array.isArray(valor)) {
-      const precos = valor
+      const ativas = valor.filter(
+        (item) => this.disponibilidadeEmJsonLd(item) === true,
+      );
+      const candidatas = ativas.length
+        ? ativas
+        : valor.filter((item) => this.disponibilidadeEmJsonLd(item) !== false);
+      const precos = candidatas
         .map((item) => this.buscarPrecoEmJsonLd(item, profundidade + 1))
         .filter((item): item is number => item !== null);
       return new Set(precos).size === 1 ? precos[0] : null;
@@ -178,17 +193,19 @@ export class VerificadorPrecosOfertasService {
     const ehProduto = tipos.some((tipo) => tipo.endsWith('product'));
 
     if (ehOferta) {
+      if (this.disponibilidadeEmJsonLd(valor) === false) return null;
+      const especificacao = this.ehRegistro(valor.priceSpecification)
+        ? valor.priceSpecification
+        : null;
+      const moeda = valor.priceCurrency ?? especificacao?.priceCurrency;
+      if (!this.moedaBrasileira(moeda)) return null;
       const preco = this.normalizarPreco(valor.price);
       if (preco !== null) return preco;
       const baixo = this.normalizarPreco(valor.lowPrice);
       if (baixo !== null && baixo === this.normalizarPreco(valor.highPrice))
         return baixo;
-      if (this.ehRegistro(valor.priceSpecification)) {
-        const especificado = this.normalizarPreco(
-          valor.priceSpecification.price,
-        );
-        if (especificado !== null) return especificado;
-      }
+      const especificado = this.normalizarPreco(especificacao?.price);
+      if (especificado !== null) return especificado;
     }
 
     if (ehProduto && valor.offers !== undefined) {
@@ -208,33 +225,48 @@ export class VerificadorPrecosOfertasService {
     return null;
   }
 
-  private jsonLdIndicaIndisponivel(valor: unknown, profundidade = 0): boolean {
-    if (profundidade > 10 || valor === null || valor === undefined)
-      return false;
-    if (Array.isArray(valor)) {
-      return valor.some((item) =>
-        this.jsonLdIndicaIndisponivel(item, profundidade + 1),
-      );
-    }
-    if (!this.ehRegistro(valor)) return false;
+  private moedaBrasileira(moeda: unknown): boolean {
+    return (
+      moeda == null ||
+      (typeof moeda === 'string' && moeda.trim().toUpperCase() === 'BRL')
+    );
+  }
 
-    const disponibilidade =
-      typeof valor.availability === 'string'
-        ? valor.availability.toLowerCase()
-        : '';
+  private interpretarDisponibilidade(valor: unknown): boolean | null {
+    if (typeof valor !== 'string') return null;
+    const estado = valor
+      .toLowerCase()
+      .split('/')
+      .at(-1)
+      ?.replace(/[^a-z]/gu, '');
+    if (estado === 'instock' || estado === 'limitedavailability') return true;
     if (
-      disponibilidade.endsWith('/outofstock') ||
-      disponibilidade.endsWith('/discontinued') ||
-      disponibilidade === 'outofstock' ||
-      disponibilidade === 'discontinued'
-    ) {
-      return true;
-    }
+      estado === 'outofstock' ||
+      estado === 'soldout' ||
+      estado === 'discontinued'
+    )
+      return false;
+    return null;
+  }
 
-    return Object.entries(valor).some(([chave, filho]) =>
-      ['offers', '@graph', 'mainEntity'].includes(chave)
-        ? this.jsonLdIndicaIndisponivel(filho, profundidade + 1)
-        : false,
+  private disponibilidadeEmJsonLd(
+    valor: unknown,
+    profundidade = 0,
+  ): boolean | null {
+    if (profundidade > 10) return null;
+    if (Array.isArray(valor)) {
+      const estados = valor.map((item) =>
+        this.disponibilidadeEmJsonLd(item, profundidade + 1),
+      );
+      if (estados.includes(true)) return true;
+      return estados.length > 0 && estados.every((estado) => estado === false)
+        ? false
+        : null;
+    }
+    if (!this.ehRegistro(valor)) return null;
+    return (
+      this.interpretarDisponibilidade(valor.availability) ??
+      this.disponibilidadeEmJsonLd(valor.offers, profundidade + 1)
     );
   }
 
@@ -265,6 +297,21 @@ export class VerificadorPrecosOfertasService {
     for (const padrao of padroes) {
       const preco = this.normalizarPreco(padrao.exec(html)?.[1]);
       if (preco !== null) return preco;
+    }
+    return null;
+  }
+
+  private extrairValorMeta(
+    html: string,
+    propriedades: readonly string[],
+  ): string | null {
+    for (const tag of html.matchAll(/<meta\b[^>]*>/giu)) {
+      const propriedade = /\b(?:property|name)=["']([^"']+)["']/iu
+        .exec(tag[0])?.[1]
+        ?.toLowerCase();
+      if (!propriedade || !propriedades.includes(propriedade)) continue;
+      const valor = /\bcontent=["']([^"']+)["']/iu.exec(tag[0])?.[1];
+      if (valor) return valor;
     }
     return null;
   }
@@ -729,18 +776,47 @@ export class VerificadorPrecosOfertasService {
       const matching = roots.filter(samePage);
       if (matching.length) selected = matching;
     }
+    const disponivel =
+      (selected.length === 1
+        ? this.disponibilidadeEmJsonLd(selected[0])
+        : null) ??
+      this.interpretarDisponibilidade(
+        this.extrairValorMeta(html, [
+          'product:availability',
+          'og:availability',
+        ]),
+      );
+    if (disponivel === false) {
+      return { preco: null, origem: null, indisponivel: true };
+    }
+    const disponibilidade =
+      disponivel === true ? { disponivel: true as const } : {};
     if (selected.length === 1) {
-      if (this.jsonLdIndicaIndisponivel(selected[0])) {
-        return { preco: null, origem: null, indisponivel: true };
-      }
       const preco = this.buscarPrecoEmJsonLd(selected[0]);
       if (preco !== null)
-        return { preco, origem: 'JSON_LD', indisponivel: false };
+        return {
+          preco,
+          origem: 'JSON_LD',
+          indisponivel: false,
+          ...disponibilidade,
+        };
     }
+
+    const moeda = this.extrairValorMeta(html, [
+      'product:price:currency',
+      'og:price:currency',
+    ]);
+    if (!this.moedaBrasileira(moeda))
+      return { preco: null, origem: null, indisponivel: false };
 
     const precoMeta = this.extrairPrecoMeta(html);
     if (precoMeta !== null) {
-      return { preco: precoMeta, origem: 'META', indisponivel: false };
+      return {
+        preco: precoMeta,
+        origem: 'META',
+        indisponivel: false,
+        ...disponibilidade,
+      };
     }
 
     const hostname = url?.hostname.toLowerCase() ?? '';
@@ -750,6 +826,7 @@ export class VerificadorPrecosOfertasService {
         preco: precoJson,
         origem: 'JSON_EMBUTIDO',
         indisponivel: false,
+        ...disponibilidade,
       };
     }
 
@@ -759,6 +836,7 @@ export class VerificadorPrecosOfertasService {
         preco: precoMarketplace,
         origem: 'HTML_MARKETPLACE',
         indisponivel: false,
+        ...disponibilidade,
       };
     }
 
@@ -791,6 +869,7 @@ export class VerificadorPrecosOfertasService {
       };
     }
 
+    const prazo = Date.now() + 12_000;
     for (
       let redirecionamentos = 0;
       redirecionamentos <= this.maximoRedirecionamentos;
@@ -798,8 +877,10 @@ export class VerificadorPrecosOfertasService {
     ) {
       let resposta: Awaited<ReturnType<typeof requisitarUrlPublicaUmaVez>>;
       try {
+        const restante = prazo - Date.now();
+        if (restante <= 0) throw new Error('Tempo limite da consulta à loja.');
         resposta = await requisitarUrlPublicaUmaVez(atual, {
-          timeoutMs: 15_000,
+          timeoutMs: restante,
           limiteRespostaBytes: this.limiteHtmlBytes,
           headers: {
             'User-Agent':
@@ -845,6 +926,14 @@ export class VerificadorPrecosOfertasService {
               erro instanceof Error
                 ? erro.message
                 : 'Destino de redirecionamento inválido.',
+          };
+        }
+        if (redirecionouParaOutraPublicacao(valor, atual.href)) {
+          return {
+            status: 'OUTRO_ANUNCIO',
+            urlFinal: atual.href,
+            motivo:
+              'A URL redirecionou para uma página que não corresponde ao anúncio salvo.',
           };
         }
         continue;
@@ -897,6 +986,7 @@ export class VerificadorPrecosOfertasService {
           status: 'INDISPONIVEL',
           urlFinal: atual.toString(),
           motivo: 'Os dados estruturados indicam item indisponível.',
+          estoqueConfirmado: true,
         };
       }
       if (extraido.preco !== null && extraido.origem !== null) {
@@ -904,9 +994,8 @@ export class VerificadorPrecosOfertasService {
           status: 'SUCESSO',
           preco: extraido.preco,
           urlFinal: atual.toString(),
-          // Mantém o contrato legado da API. Métodos novos de extração são
-          // reportados como META para não quebrar consumidores existentes.
           origemPreco: extraido.origem,
+          ...(extraido.disponivel && { disponivel: true }),
         };
       }
 
@@ -928,6 +1017,7 @@ export class VerificadorPrecosOfertasService {
         enrich: false,
         criabytePlan: false,
         noBrowser: false,
+        verificarOferta: true,
       });
       const oferta = this.ehRegistro(resultado.ofertaColetada)
         ? resultado.ofertaColetada
@@ -957,7 +1047,9 @@ export class VerificadorPrecosOfertasService {
       }
       if (erro) return { status: 'ERRO', motivo: erro };
 
-      const preco = this.normalizarPreco(oferta.preco);
+      const preco = this.moedaBrasileira(oferta.moeda)
+        ? this.normalizarPreco(oferta.preco)
+        : null;
       const disponivel =
         typeof oferta.disponivel === 'boolean' ? oferta.disponivel : null;
       if (preco === null && disponivel !== false) {
@@ -1018,13 +1110,33 @@ export class VerificadorPrecosOfertasService {
     urlAfiliada: string | null;
   }): Promise<ResultadoVerificacaoOferta> {
     const original = await this.consultarUrl(dados.urlOriginal);
-    if (original.status === 'SUCESSO') {
+    if (
+      original.status === 'SUCESSO' ||
+      original.status === 'OUTRO_ANUNCIO' ||
+      (original.status === 'INDISPONIVEL' && original.estoqueConfirmado)
+    ) {
       return { ...original, urlConsultada: 'ORIGINAL' };
     }
 
     if (dados.urlAfiliada && dados.urlAfiliada !== dados.urlOriginal) {
       const afiliada = await this.consultarUrl(dados.urlAfiliada);
-      if (afiliada.status === 'SUCESSO') {
+      if (afiliada.status === 'OUTRO_ANUNCIO')
+        return { ...afiliada, urlConsultada: 'AFILIADA' };
+      if (
+        'urlFinal' in afiliada &&
+        redirecionouParaOutraPublicacao(dados.urlOriginal, afiliada.urlFinal)
+      ) {
+        return {
+          status: 'OUTRO_ANUNCIO',
+          urlConsultada: 'AFILIADA',
+          urlFinal: afiliada.urlFinal!,
+          motivo: 'O link afiliado não leva ao mesmo anúncio da URL original.',
+        };
+      }
+      if (
+        afiliada.status === 'SUCESSO' ||
+        (afiliada.status === 'INDISPONIVEL' && afiliada.estoqueConfirmado)
+      ) {
         return { ...afiliada, urlConsultada: 'AFILIADA' };
       }
       if (

@@ -9,6 +9,7 @@ type ExtratorTeste = {
     preco: number | null;
     origem: 'JSON_LD' | 'META' | 'JSON_EMBUTIDO' | 'HTML_MARKETPLACE' | null;
     indisponivel: boolean;
+    disponivel?: boolean;
   };
 };
 
@@ -24,8 +25,12 @@ describe('VerificadorPrecosOfertasService', () => {
       ofertaColetada: { disponivel: false },
     } as Awaited<ReturnType<ProdutoIaPythonService['importarUrl']>>);
 
-    await expect(service.confirmarComProdutoIa('https://loja.com/item')).resolves.toMatchObject({
-      status: 'SUCESSO', disponivel: false, preco: null,
+    await expect(
+      service.confirmarComProdutoIa('https://loja.com/item'),
+    ).resolves.toMatchObject({
+      status: 'SUCESSO',
+      disponivel: false,
+      preco: null,
     });
   });
 
@@ -46,6 +51,7 @@ describe('VerificadorPrecosOfertasService', () => {
       preco: 3699.9,
       origem: 'JSON_LD',
       indisponivel: false,
+      disponivel: true,
     });
   });
 
@@ -187,22 +193,42 @@ describe('VerificadorPrecosOfertasService', () => {
   });
 
   it.each([
-    ['KaBuM', 'https://www.kabum.com.br/produto/123/teste', '<div data-testid="price">R$ 1.899,90</div>'],
-    ['Pichau', 'https://www.pichau.com.br/produto-teste-x1', '<span id="valor-promocional">R$ 2.499,00</span>'],
-    ['Terabyte', 'https://www.terabyteshop.com.br/produto/123/teste', '<div id="valVista">R$ 3.199,90</div>'],
-    ['AliExpress', 'https://pt.aliexpress.com/item/1005001234567890.html', '<div class="product-price-value">R$ 799,50</div>'],
-  ])('extrai preço principal de %s por marcador semântico', (_loja, url, html) => {
-    expect(
-      extrator.extrairPrecoEstruturado(html, new URL(url)),
-    ).toEqual({
-      preco: url.includes('kabum') ? 1899.9
-        : url.includes('pichau') ? 2499
-        : url.includes('terabyte') ? 3199.9
-        : 799.5,
-      origem: 'HTML_MARKETPLACE',
-      indisponivel: false,
-    });
-  });
+    [
+      'KaBuM',
+      'https://www.kabum.com.br/produto/123/teste',
+      '<div data-testid="price">R$ 1.899,90</div>',
+    ],
+    [
+      'Pichau',
+      'https://www.pichau.com.br/produto-teste-x1',
+      '<span id="valor-promocional">R$ 2.499,00</span>',
+    ],
+    [
+      'Terabyte',
+      'https://www.terabyteshop.com.br/produto/123/teste',
+      '<div id="valVista">R$ 3.199,90</div>',
+    ],
+    [
+      'AliExpress',
+      'https://pt.aliexpress.com/item/1005001234567890.html',
+      '<div class="product-price-value">R$ 799,50</div>',
+    ],
+  ])(
+    'extrai preço principal de %s por marcador semântico',
+    (_loja, url, html) => {
+      expect(extrator.extrairPrecoEstruturado(html, new URL(url))).toEqual({
+        preco: url.includes('kabum')
+          ? 1899.9
+          : url.includes('pichau')
+            ? 2499
+            : url.includes('terabyte')
+              ? 3199.9
+              : 799.5,
+        origem: 'HTML_MARKETPLACE',
+        indisponivel: false,
+      });
+    },
+  );
 
   it('ignora preço antigo quando a loja também expõe um preço final', () => {
     const html = `
@@ -315,6 +341,33 @@ describe('seleção conservadora de preços', () => {
         },
       }).indisponivel,
     ).toBe(true);
+  });
+  it('usa a oferta em estoque quando outra do mesmo item está esgotada', () => {
+    expect(
+      extract({
+        '@type': 'Product',
+        offers: [
+          {
+            '@type': 'Offer',
+            price: 80,
+            availability: 'https://schema.org/OutOfStock',
+          },
+          {
+            '@type': 'Offer',
+            price: 110,
+            availability: 'https://schema.org/InStock',
+          },
+        ],
+      }),
+    ).toMatchObject({ preco: 110, indisponivel: false, disponivel: true });
+  });
+  it('não confirma um preço explicitamente em outra moeda', () => {
+    expect(
+      extract({
+        '@type': 'Product',
+        offers: { '@type': 'Offer', price: 100, priceCurrency: 'USD' },
+      }).preco,
+    ).toBeNull();
   });
   it('ignora preço melhor de recomendação em hidratação', () => {
     const html =

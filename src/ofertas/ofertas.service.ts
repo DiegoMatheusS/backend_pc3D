@@ -16,6 +16,10 @@ import { AtualizarParceiroDto } from './dtos/atualizar-parceiro.dto';
 import { CriarOfertaDto } from './dtos/criar-oferta.dto';
 import { CriarParceiroDto } from './dtos/criar-parceiro.dto';
 import { VerificadorPrecosOfertasService } from './verificador-precos-ofertas.service';
+import {
+  codigosMarketplaceDivergem,
+  redirecionouParaOutraPublicacao,
+} from './utils/identidade-publicacao';
 
 @Injectable()
 export class OfertasService {
@@ -694,10 +698,10 @@ export class OfertasService {
     }
 
     if (
-      codigoMarketplaceSalvo &&
-      confirmacao.codigoMarketplace &&
-      this.normalizarIdentidade(codigoMarketplaceSalvo) !==
-        this.normalizarIdentidade(confirmacao.codigoMarketplace)
+      codigosMarketplaceDivergem(
+        codigoMarketplaceSalvo,
+        confirmacao.codigoMarketplace,
+      )
     ) {
       return {
         confere: false,
@@ -754,6 +758,8 @@ export class OfertasService {
         urlOriginal: true,
         urlAfiliada: true,
         codigoMarketplace: true,
+        status: true,
+        atualizadoEm: true,
         produto: {
           select: {
             id: true,
@@ -796,6 +802,9 @@ export class OfertasService {
       revisaoNecessaria: boolean;
       motivo: string | null;
       produtoIaUtilizada: boolean;
+      disponibilidadeVerificada?: boolean | null;
+      reativada?: boolean;
+      identidadeConfirmada?: false;
       verificadoEm: Date;
     }> = [];
 
@@ -829,66 +838,88 @@ export class OfertasService {
       const precoHeuristico =
         verificacao.status === 'SUCESSO' &&
         ['JSON_EMBUTIDO', 'HTML_MARKETPLACE'].includes(verificacao.origemPreco);
+      const estoqueDiretoIndisponivel =
+        verificacao.status === 'INDISPONIVEL' &&
+        verificacao.estoqueConfirmado === true;
+      const precisaConfirmarEstoque =
+        oferta.status === StatusOferta.INDISPONIVEL &&
+        verificacao.status === 'SUCESSO' &&
+        verificacao.disponivel !== true;
       const precisaProdutoIa =
-        precoHeuristico ||
-        verificacao.status !== 'SUCESSO' ||
-        (variacaoDireta !== null && variacaoDireta > limiteVariacaoPercentual);
+        verificacao.status !== 'OUTRO_ANUNCIO' &&
+        !estoqueDiretoIndisponivel &&
+        (precoHeuristico ||
+          precisaConfirmarEstoque ||
+          verificacao.status !== 'SUCESSO' ||
+          (variacaoDireta !== null &&
+            variacaoDireta > limiteVariacaoPercentual));
 
       if (precisaProdutoIa) {
         produtoIaUtilizada = true;
         const urlParaIa =
           verificacao.urlConsultada === 'AFILIADA' && oferta.urlAfiliada
             ? oferta.urlAfiliada
-            : oferta.urlOriginal;
+            : oferta.urlOriginal || oferta.urlAfiliada || '';
         confirmacaoIa =
           await this.verificadorPrecos.confirmarComProdutoIa(urlParaIa);
       }
 
-      if (confirmacaoIa?.status === 'SUCESSO') {
-        const identidade = this.identidadeProdutoIaConfere(
-          oferta.produto,
-          oferta.codigoMarketplace,
-          confirmacaoIa,
-        );
-        if (!identidade.confere) {
-          await this.prisma.oferta.update({
-            where: { id: oferta.id },
-            data: { coletadoEm: tentativaEm },
-          });
-          resultados.push({
-            ofertaId: oferta.id,
-            produtoId: oferta.produto.id,
-            produtoNome: oferta.produto.nome,
-            parceiro: oferta.parceiro.nome,
-            precoAnteriorBanco: precoSalvo,
-            precoEncontrado: confirmacaoIa.preco,
-            precoAnteriorEncontrado: confirmacaoIa.precoAnterior,
-            variacaoPercentual:
-              confirmacaoIa.preco === null
-                ? null
-                : this.calcularVariacaoPercentual(
-                    precoSalvo,
-                    confirmacaoIa.preco,
-                  ),
-            fontePreco: confirmacaoIa.fontePreco,
-            urlConsultada: verificacao.urlConsultada ?? null,
-            urlFinal: confirmacaoIa.urlFinal,
-            status: 'REVISAR',
-            revisaoNecessaria: true,
-            motivo: identidade.motivo ?? 'Identidade do item não confirmada.',
-            produtoIaUtilizada,
-            verificadoEm: tentativaEm,
-          });
-          continue;
-        }
+      const coletaOutroAnuncio =
+        verificacao.status === 'OUTRO_ANUNCIO' ||
+        (confirmacaoIa?.status === 'SUCESSO' &&
+          redirecionouParaOutraPublicacao(
+            oferta.urlOriginal,
+            confirmacaoIa.urlFinal,
+          ));
+      const identidade =
+        confirmacaoIa?.status === 'SUCESSO'
+          ? this.identidadeProdutoIaConfere(
+              oferta.produto,
+              oferta.codigoMarketplace,
+              confirmacaoIa,
+            )
+          : null;
+      if (coletaOutroAnuncio || identidade?.confere === false) {
+        await this.prisma.oferta.update({
+          where: { id: oferta.id },
+          data: { coletadoEm: tentativaEm },
+        });
+        resultados.push({
+          ofertaId: oferta.id,
+          produtoId: oferta.produto.id,
+          produtoNome: oferta.produto.nome,
+          parceiro: oferta.parceiro.nome,
+          precoAnteriorBanco: precoSalvo,
+          precoEncontrado: null,
+          precoAnteriorEncontrado: null,
+          variacaoPercentual: null,
+          fontePreco: null,
+          urlConsultada: verificacao.urlConsultada ?? null,
+          urlFinal:
+            confirmacaoIa?.status === 'SUCESSO'
+              ? (confirmacaoIa.urlFinal ?? urlFinal)
+              : urlFinal,
+          status: 'REVISAR',
+          revisaoNecessaria: true,
+          motivo:
+            verificacao.status === 'OUTRO_ANUNCIO'
+              ? verificacao.motivo
+              : (identidade?.motivo ??
+                'A página redirecionou para outro anúncio.'),
+          produtoIaUtilizada,
+          identidadeConfirmada: false,
+          verificadoEm: tentativaEm,
+        });
+        continue;
       }
 
       if (
-        confirmacaoIa?.status === 'SUCESSO' &&
-        confirmacaoIa.disponivel === false
+        estoqueDiretoIndisponivel ||
+        (confirmacaoIa?.status === 'SUCESSO' &&
+          confirmacaoIa.disponivel === false)
       ) {
-        await this.prisma.oferta.update({
-          where: { id: oferta.id },
+        const saved = await this.prisma.oferta.updateMany({
+          where: { id: oferta.id, atualizadoEm: oferta.atualizadoEm },
           data: {
             status: StatusOferta.INDISPONIVEL,
             verificadoEm: tentativaEm,
@@ -906,11 +937,19 @@ export class OfertasService {
           variacaoPercentual: null,
           fontePreco: null,
           urlConsultada: verificacao.urlConsultada ?? null,
-          urlFinal: confirmacaoIa.urlFinal ?? urlFinal,
-          status: 'INDISPONIVEL',
-          revisaoNecessaria: false,
-          motivo: 'A Produto IA confirmou indisponibilidade.',
+          urlFinal:
+            confirmacaoIa?.status === 'SUCESSO'
+              ? (confirmacaoIa.urlFinal ?? urlFinal)
+              : urlFinal,
+          status: saved.count ? 'INDISPONIVEL' : 'REVISAR',
+          revisaoNecessaria: !saved.count,
+          motivo: !saved.count
+            ? 'A oferta foi alterada durante a consulta. Verifique novamente.'
+            : estoqueDiretoIndisponivel
+              ? 'O anúncio informa que o produto está indisponível.'
+              : 'A Produto IA confirmou indisponibilidade.',
           produtoIaUtilizada,
+          disponibilidadeVerificada: false,
           verificadoEm: tentativaEm,
         });
         continue;
@@ -1119,9 +1158,18 @@ export class OfertasService {
         precoEncontrado,
       );
       const mudouPreco = precoEncontrado !== precoSalvo;
-      await this.prisma.$transaction(async (tx) => {
-        await tx.oferta.update({
-          where: { id: oferta.id },
+      const disponibilidadeVerificada =
+        (verificacao.status === 'SUCESSO' && verificacao.disponivel === true) ||
+        (confirmacaoIa?.status === 'SUCESSO' &&
+          confirmacaoIa.disponivel === true)
+          ? true
+          : null;
+      const reativada =
+        oferta.status === StatusOferta.INDISPONIVEL &&
+        disponibilidadeVerificada === true;
+      const salvou = await this.prisma.$transaction(async (tx) => {
+        const saved = await tx.oferta.updateMany({
+          where: { id: oferta.id, atualizadoEm: oferta.atualizadoEm },
           data: {
             ...(mudouPreco && {
               precoAnterior:
@@ -1137,11 +1185,11 @@ export class OfertasService {
               }),
             verificadoEm: tentativaEm,
             coletadoEm: tentativaEm,
-            status: StatusOferta.ATIVA,
+            ...(reativada && { status: StatusOferta.ATIVA }),
           },
         });
 
-        if (mudouPreco) {
+        if (saved.count && mudouPreco) {
           await tx.historicoPrecoOferta.create({
             data: {
               ofertaId: oferta.id,
@@ -1150,6 +1198,7 @@ export class OfertasService {
             },
           });
         }
+        return saved.count > 0;
       });
 
       resultados.push({
@@ -1164,10 +1213,18 @@ export class OfertasService {
         fontePreco,
         urlConsultada: verificacao.urlConsultada ?? null,
         urlFinal,
-        status: mudouPreco ? 'ATUALIZADO' : 'SEM_ALTERACAO',
-        revisaoNecessaria: false,
-        motivo: null,
+        status: !salvou
+          ? 'REVISAR'
+          : mudouPreco || reativada
+            ? 'ATUALIZADO'
+            : 'SEM_ALTERACAO',
+        revisaoNecessaria: !salvou,
+        motivo: salvou
+          ? null
+          : 'A oferta foi alterada durante a consulta. Verifique novamente.',
         produtoIaUtilizada,
+        disponibilidadeVerificada,
+        reativada: salvou && reativada,
         verificadoEm: tentativaEm,
       });
     }
@@ -1217,7 +1274,7 @@ export class OfertasService {
                 : 'FALHOU',
       })),
       observacao:
-        'REVISAR, BLOQUEADO e ERRO preservam o preço salvo. A verificação altera somente a Oferta e nunca modifica Produto ou Hardware.',
+        'O preço e a disponibilidade são confirmados separadamente. Uma oferta esgotada volta a ficar ativa após confirmação de estoque.',
     };
   }
 
