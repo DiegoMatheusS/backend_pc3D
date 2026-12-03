@@ -1,4 +1,7 @@
-import { DescobrirOfertasService } from './descobrir-ofertas.service';
+import {
+  DescobrirOfertasService,
+  timeoutBuscaOfertasMs,
+} from './descobrir-ofertas.service';
 import { postProdutoIa } from '../ia/produto-ia-http';
 import { DescobrirOfertasDto } from './dtos/descobrir-ofertas.dto';
 import { validate } from 'class-validator';
@@ -55,6 +58,42 @@ describe('busca em outras lojas', () => {
         consulta: 'RTX 4060',
       }),
     ).rejects.toThrow('inválidos');
+  });
+  it('explica chave divergente e erro do Cloudflare após migração', async () => {
+    post.mockResolvedValue(new Response('negado', { status: 401 }));
+    await expect(
+      new DescobrirOfertasService().buscar({
+        loja: 'AMAZON',
+        consulta: 'RTX 4060',
+      }),
+    ).rejects.toThrow('PRODUTO_IA_API_KEY');
+    post.mockResolvedValue(new Response('', { status: 530 }));
+    await expect(
+      new DescobrirOfertasService().buscar({
+        loja: 'AMAZON',
+        consulta: 'RTX 4060',
+      }),
+    ).rejects.toThrow('Cloudflare');
+  });
+  it('tempo esgotado vira 504 com orientação', async () => {
+    const erro = new Error('timeout');
+    erro.name = 'TimeoutError';
+    post.mockRejectedValue(erro);
+    await expect(
+      new DescobrirOfertasService().buscar({
+        loja: 'MAGALU',
+        consulta: 'RTX 4060',
+      }),
+    ).rejects.toThrow('não respondeu em 45s');
+  });
+  it('timeout configurável com limites', () => {
+    process.env.PRODUTO_IA_OFFERS_TIMEOUT_MS = '60000';
+    expect(timeoutBuscaOfertasMs()).toBe(60000);
+    process.env.PRODUTO_IA_OFFERS_TIMEOUT_MS = '500000';
+    expect(timeoutBuscaOfertasMs()).toBe(95000);
+    process.env.PRODUTO_IA_OFFERS_TIMEOUT_MS = 'x';
+    expect(timeoutBuscaOfertasMs()).toBe(45000);
+    delete process.env.PRODUTO_IA_OFFERS_TIMEOUT_MS;
   });
   it('não faz chamadas sem configurar a integração', async () => {
     delete process.env.PRODUTO_IA_API_KEY;
