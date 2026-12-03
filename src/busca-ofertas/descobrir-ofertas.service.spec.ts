@@ -105,6 +105,36 @@ describe('busca em outras lojas', () => {
     ).rejects.toThrow('configurada');
     expect(post).not.toHaveBeenCalled();
   });
+  it('encaminha anúncios lidos pela extensão e valida os links', async () => {
+    post.mockResolvedValue(
+      new Response(JSON.stringify({ itens: [], avisos: [] })),
+    );
+    const candidatosNavegador = [
+      {
+        url: 'https://www.amazon.com.br/dp/B0C7W8GZMJ',
+        titulo: 'Placa de Video RTX 4060 MSI',
+        preco: 3799.05,
+      },
+    ];
+    await new DescobrirOfertasService().buscar({
+      loja: 'AMAZON',
+      consulta: 'RTX 4060',
+      candidatosNavegador,
+    });
+    expect(JSON.parse(String(post.mock.calls[0][1].body))).toMatchObject({
+      candidatosNavegador,
+    });
+    const errors = await validate(
+      plainToInstance(DescobrirOfertasDto, {
+        loja: 'AMAZON',
+        consulta: 'RTX 4060',
+        candidatosNavegador: [
+          { url: 'javascript:alert(1)', titulo: 'x', preco: -1 },
+        ],
+      }),
+    );
+    expect(errors.map((e) => e.property)).toContain('candidatosNavegador');
+  });
   it('rejeita lojas arbitrárias e limites excessivos', async () => {
     const errors = await validate(
       plainToInstance(DescobrirOfertasDto, {
