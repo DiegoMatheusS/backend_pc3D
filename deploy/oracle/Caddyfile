@@ -1,0 +1,11 @@
+# HTTPS automático (Let's Encrypt). No Cloudflare, os registros destes domínios
+# devem estar como "DNS only" (nuvem cinza) até o certificado sair.
+{$API_DOMAIN} {
+	encode gzip
+	reverse_proxy backend:3000
+}
+
+{$IA_DOMAIN} {
+	encode gzip
+	reverse_proxy projetoia:8000
+}
